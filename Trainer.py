@@ -1,0 +1,468 @@
+"""EViL/Trainer.py"""
+
+import torch
+
+import Framework
+from Datasets.Base import BaseDataset
+from Datasets.utils import BasicPointCloud, apply_background_color
+from Logging import Logger
+from Methods.Base.GuiTrainer import GuiTrainer
+from Methods.Base.utils import pre_training_callback, training_callback, post_training_callback
+from Methods.EViL.Loss import EViLLoss
+from Methods.EViL.utils import enable_expandable_segments, carve, GaussianPointCloud
+from Methods.EViL.EViLCudaBackend import farthest_point_sampling
+from Optim.knn_utils import compute_knn_distances
+from Optim.Samplers.DatasetSamplers import DatasetSampler
+from Optim.point_cloud_utils import compute_dense_point_cloud
+
+
+@Framework.Configurable.configure(
+    NUM_ITERATIONS=30_000,
+    DENSIFICATION_MODE='evil',  # 'adc', 'mcmc', 'evil', or 'confidence'
+    DENSIFICATION_START_ITERATION=600,  # while official code states 500, densification actually starts at 600 there
+    DENSIFICATION_END_ITERATION=24_900,  # should be set to 14900 when using ADC; while official code states 15000, densification actually stops at 14900 there
+    DENSIFICATION_INTERVAL=100,
+    MAX_PRIMITIVES=1_000_000,  # not used with ADC
+    MORTON_ORDERING_INTERVAL=5_000,  # lowering to 2500 or 1000 may improve performance when number of Gaussians is high
+    MORTON_ORDERING_END_ITERATION=25_000,  # should be set to 15000 when using ADC
+    DENSIFICATION_MIN_OPACITY=0.005,  # Gaussians below this opacity are pruned, relocated, or never copied
+    ADC=Framework.ConfigParameterList(
+        GRAD_THRESHOLD=0.0002,
+        PERCENT_DENSE=0.01,
+        USE_ABS_GRAD=False,
+        OPACITY_RESET_INTERVAL=3_000,
+        EXTRA_OPACITY_RESET_ITERATION=500,
+        SPEEDYSPLAT_PRUNING=Framework.ConfigParameterList(
+            USE=False,
+            START_ITERATION=6_000,
+            END_ITERATION=30_000,
+            INTERVAL=3_000,
+            SOFT_PRUNING_RATIO=0.8,
+            HARD_PRUNING_RATIO=0.3,
+        ),
+    ),
+    MCMC=Framework.ConfigParameterList(
+        ADD_NOISE=True,  # opacity-gated position noise after every optimizer step
+    ),
+    CONFIDENCE=Framework.ConfigParameterList(
+        RELOCATION_INTERVAL=400,  # iterations between relocations, counted from the densification start
+        COLOR_INITIALIZATION_ITERATIONS=400,  # iterations a relocated Gaussian awaits color initialization
+    ),
+    EVIL=Framework.ConfigParameterList(
+        RELOCATION_INTERVAL=400,  # iterations between relocations (also of the error volume), counted from the densification start
+        COLOR_INITIALIZATION_ITERATIONS=400,  # iterations a relocated Gaussian awaits color initialization
+    ),
+    FILTER_3D=Framework.ConfigParameterList(
+        USE=True,
+        ORIGINAL_FORMULATION=False,  # if True, the original formulation from the Mip-Splatting paper is used
+        FILTER_VARIANCE=0.0902,
+    ),
+    USE_RANDOM_BACKGROUND_COLOR=False,  # prevents the model from overfitting to the background color
+    MIN_OPACITY_AFTER_TRAINING=1 / 255,
+    USE_DENSE_INITIALIZATION=False,  # if True, dense triangulated points are added to the initialization as in the EDGS paper
+    RANDOM_INITIALIZATION=Framework.ConfigParameterList(
+        FORCE=False,  # if True, the point cloud from the dataset will be ignored
+        N_POINTS=100_000,  # number of random points to be sampled within the scene bounding box
+        ENABLE_CARVING=True,  # removes points that are never in-frustum in any training view
+        CARVING_IN_ALL_FRUSTUMS=False,  # removes points not in-frustum in all views
+        CARVING_ENFORCE_ALPHA=False,  # removes points that project to a pixel with alpha=0 in any view where the point is in-frustum
+    ),
+    LOSS=Framework.ConfigParameterList(
+        LAMBDA_L1=0.8,  # weight for the per-pixel L1 loss on the rgb image
+        LAMBDA_DSSIM=0.2,  # weight for the DSSIM loss on the rgb image
+        LAMBDA_OPACITY_REGULARIZATION=0.01,  # should be set to 0.0 when using ADC
+        LAMBDA_SCALE_REGULARIZATION=0.01,  # should be set to 0.0 when using ADC
+        REGULARIZATION_END_ITERATION=25_000,  # end of the opacity and scale regularization
+        LAMBDA_CONFIDENCE_REGULARIZATION=0.075,  # weight for the confidence regularization
+        LAMBDA_L2_ERROR_VOLUME=1.0,  # weight for the per-pixel L2 loss on the error volume rendering
+        LAMBDA_MASS_REGULARIZATION_ERROR_VOLUME=0.01,  # weight for the mass regularization of the error volume (the mean optical depth of its rendering)
+    ),
+    OPTIMIZER=Framework.ConfigParameterList(
+        LEARNING_RATE_MEANS_INIT=0.00016,
+        LEARNING_RATE_MEANS_FINAL=0.0000016,
+        LEARNING_RATE_MEANS_MAX_STEPS=30_000,
+        LEARNING_RATE_SCALES=0.005,
+        LEARNING_RATE_ROTATIONS=0.001,
+        LEARNING_RATE_OPACITIES=0.025,  # use 0.05 (old default in official code) with MCMC densification or Speedy-Splat pruning to match the respective paper
+        LEARNING_RATE_BASE_COLORS=0.000705237,  # 0.0025 * SH_C0; NASG/NASGabor and Neural use 0.00025
+        LEARNING_RATE_RESIDUAL_PARAMS=0.000125,  # 0.0025 / 20; NASG/NASGabor use 0.0025 (always scaled by the training view spacing), Neural 0.008, SB 0.0025
+        LEARNING_RATE_SV_SITES=0.002,  # only used with the SV appearance
+        LEARNING_RATE_SV_TAUS=0.006,  # only used with the SV appearance
+        LEARNING_RATE_SV_COLORS=0.0008,  # only used with the SV appearance
+        LEARNING_RATE_MLP_WEIGHTS=0.003,  # only used with the Neural appearance (decayed to 0.1x over training)
+        AUTO_OPACITY_LEARNING_RATE=False,  # scales the opacity learning rate within 0.025 and 0.05 based on the training view distribution
+        LATE_COSINE_DECAY=Framework.ConfigParameterList(  # cosine-decays all learning rates but the means' (which keep their exponential decay) until the last iteration
+            START_ITERATION=25_000,
+            FINAL_FACTOR=0.1,  # fraction of the learning rates reached at the last iteration (1.0 disables the decay)
+        ),
+        APPEARANCE_COSINE_DECAY=Framework.ConfigParameterList(
+            USE=False,  # cosine-decays the base color + residual param lrs (SV instead: sites + temperatures, all colors constant like its reference)
+            START_ITERATION=7_000,  # decay start; SV reference: 1000
+            MAX_STEPS=37_000,  # decay end, zero lr after; NASG/NASGabor reference: full iteration count (~13% of the initial lr left at 30k), SV reference: NUM_ITERATIONS - 3000 (freezing the geometry there too)
+            FINAL_FACTOR=0.0,  # fraction of the initial lr reached at MAX_STEPS; SV reference: 0.1
+            WARMUP_FACTOR=1.0,  # fraction of the initial lr before START_ITERATION (0 = frozen warmup); SV reference: 0
+        ),
+    ),
+    PARAMETER_EMA=Framework.ConfigParameterList(  # exponential moving average of all Gaussian parameters, replaces them after training
+        DECAY=0.999,  # 0.0 disables the average
+        START_ITERATION=25_001,  # after the last densification and Morton ordering
+    ),
+    ERROR_VOLUME=Framework.ConfigParameterList(  # reconstructed throughout training (its densification follows the densification schedule above), saved with the model, rendered at inference
+        DENSIFICATION_MODE='confidence',  # 'mcmc': relocation of dead primitives and growth sampled by opacity; 'confidence': relocation by the least explained error and growth sampled by the gradient rank
+        MAX_PRIMITIVES=1_000_000,  # cap for the densification of the error volume
+        INJECT_NOISE=False,  # opacity-gated position noise of MCMC (https://arxiv.org/abs/2404.09591) for the error volume
+        DOWNSAMPLING=1,  # the error volume is trained at 1/DOWNSAMPLING of the image resolution (error map and depth statistics averaged over DOWNSAMPLING x DOWNSAMPLING pixels)
+        USE_3D_FILTER=True,  # clamp-only 3D filter: lower-bounds the scales so that the cutoff has a radius of at least one pixel in the closest training view (Nyquist)
+        OPTIMIZER=Framework.ConfigParameterList(
+            LEARNING_RATE_MAX_STEPS=30_000,  # all learning rates decay exponentially from their initial to their final value over this many iterations
+            LEARNING_RATE_MEANS_INIT=0.0002,
+            LEARNING_RATE_MEANS_FINAL=0.00002,
+            LEARNING_RATE_DENSITIES_INIT=0.05,  # unactivated density, i.e., roughly relative steps
+            LEARNING_RATE_DENSITIES_FINAL=0.005,
+            LEARNING_RATE_SCALES_INIT=0.005,
+            LEARNING_RATE_SCALES_FINAL=0.0005,
+            LEARNING_RATE_ROTATIONS_INIT=0.001,
+            LEARNING_RATE_ROTATIONS_FINAL=0.0001,
+        ),
+    ),
+)
+class EViLTrainer(GuiTrainer):
+    """Defines the trainer for the EViL variant."""
+
+    def __init__(self, **kwargs) -> None:
+        self.requires_empty_cache = True
+        if not Framework.config.TRAINING.GUI.ACTIVATE:
+            if enable_expandable_segments():
+                self.requires_empty_cache = False
+                Logger.log_info('using "expandable_segments:True" with the torch cuda memory allocator')
+        super().__init__(**kwargs)
+        if self.DENSIFICATION_MODE not in ('adc', 'mcmc', 'evil', 'confidence'):
+            raise Framework.TrainingError(f'DENSIFICATION_MODE must be one of adc/mcmc/evil/confidence, got {self.DENSIFICATION_MODE}')
+        if self.ERROR_VOLUME.DENSIFICATION_MODE not in ('mcmc', 'confidence'):
+            raise Framework.TrainingError(f'ERROR_VOLUME.DENSIFICATION_MODE must be one of mcmc/confidence, got {self.ERROR_VOLUME.DENSIFICATION_MODE}')
+        if self.DENSIFICATION_MODE == 'evil' and self.model.error_volume is None:
+            raise Framework.TrainingError('DENSIFICATION_MODE evil requires MODEL.ERROR_VOLUME.USE')
+        if self.FILTER_3D.USE and self.FILTER_3D.ORIGINAL_FORMULATION and self.DENSIFICATION_MODE not in ('adc', 'mcmc'):
+            raise Framework.TrainingError(f'FILTER_3D.ORIGINAL_FORMULATION requires DENSIFICATION_MODE adc or mcmc, got {self.DENSIFICATION_MODE}')
+        if self.DENSIFICATION_MODE == 'adc' and self.ADC.SPEEDYSPLAT_PRUNING.USE and self.PARAMETER_EMA.DECAY > 0.0:
+            raise Framework.TrainingError(f'ADC.SPEEDYSPLAT_PRUNING requires PARAMETER_EMA.DECAY 0.0, got {self.PARAMETER_EMA.DECAY}')
+        self.train_sampler = None
+        self.loss = None
+
+    @pre_training_callback(priority=50)
+    @torch.no_grad()
+    def create_sampler(self, _, dataset: 'BaseDataset') -> None:
+        """Creates the sampler."""
+        self.train_sampler = DatasetSampler(dataset=dataset.train(), random=True)
+
+    @pre_training_callback(priority=40)
+    @torch.no_grad()
+    def setup_gaussians(self, _, dataset: 'BaseDataset') -> None:
+        """Sets up the model."""
+        dataset.train()
+        camera_centers = torch.stack([view.position for view in dataset])
+        radius = (1.1 * torch.max(torch.linalg.norm(camera_centers - torch.mean(camera_centers, dim=0), dim=1))).item()
+        Logger.log_info(f'training cameras extent: {radius:.2f}')
+
+        initial_scale_multiplier, initial_opacity = 1.0, 0.1
+        if self.DENSIFICATION_MODE == 'mcmc':
+            initial_scale_multiplier, initial_opacity = 0.1, 0.5
+        if dataset.point_cloud is not None and not self.RANDOM_INITIALIZATION.FORCE:
+            point_cloud = dataset.point_cloud
+        else:
+            samples = torch.rand((self.RANDOM_INITIALIZATION.N_POINTS, 3), dtype=torch.float32, device=Framework.config.GLOBAL.DEFAULT_DEVICE)
+            positions = samples * dataset.bounding_box.size + dataset.bounding_box.min
+            if self.RANDOM_INITIALIZATION.ENABLE_CARVING:
+                positions = carve(positions, dataset, self.RANDOM_INITIALIZATION.CARVING_IN_ALL_FRUSTUMS, self.RANDOM_INITIALIZATION.CARVING_ENFORCE_ALPHA)
+            point_cloud = BasicPointCloud(positions)
+        initial_gaussians = GaussianPointCloud(
+            point_cloud.positions,
+            point_cloud.colors,
+            initial_scale_multiplier=initial_scale_multiplier,
+            initial_opacity=initial_opacity,
+        )
+        if self.USE_DENSE_INITIALIZATION:
+            # dense points are added with scales proportional to their camera distance
+            point_cloud, distances = compute_dense_point_cloud(dataset, load_in_workers=self.DATA.PRELOADING_LEVEL == 0)
+            dense_gaussians = GaussianPointCloud(point_cloud.positions, point_cloud.colors, scales=distances[:, None].repeat(1, 3), initial_scale_multiplier=0.0005, initial_opacity=0.5)
+            initial_gaussians = GaussianPointCloud(
+                torch.cat([initial_gaussians.positions, dense_gaussians.positions]),
+                torch.cat([initial_gaussians.colors, dense_gaussians.colors]),
+                scales=torch.cat([initial_gaussians.scales, dense_gaussians.scales]),
+                opacities=torch.cat([initial_gaussians.opacities, dense_gaussians.opacities]),
+            )
+        point_cloud = initial_gaussians  # all initial points, for the error volume
+        if self.DENSIFICATION_MODE != 'adc' and initial_gaussians.n_points > self.MAX_PRIMITIVES:
+            Logger.log_info(f'subsampling the initial point cloud from {initial_gaussians.n_points:,} to {self.MAX_PRIMITIVES:,} points')
+            indices = farthest_point_sampling(initial_gaussians.positions, self.MAX_PRIMITIVES)
+            initial_gaussians = GaussianPointCloud(
+                initial_gaussians.positions[indices],
+                initial_gaussians.colors[indices],
+                scales=initial_gaussians.scales[indices],
+                opacities=initial_gaussians.opacities[indices],
+            )
+
+        if self.OPTIMIZER.AUTO_OPACITY_LEARNING_RATE:
+            # scenes with training views further apart get a larger opacity learning rate
+            n_neighbors = max(1, min(3, camera_centers.shape[0] - 1))
+            mean_knn_distance = compute_knn_distances(camera_centers, n_neighbors=n_neighbors).mean().item()
+            distance_ratio = 0.3536 / mean_knn_distance
+            self.OPTIMIZER.LEARNING_RATE_OPACITIES = min(max(0.025 * distance_ratio ** -0.6, 0.025), 0.05)
+            Logger.log_info(f'auto opacity lr from mean camera distance {mean_knn_distance:.4f}: {self.OPTIMIZER.LEARNING_RATE_OPACITIES:.3e}')
+        self.model.gaussians.appearance.auto_scale_learning_rates(self.OPTIMIZER, camera_centers)  # no-op for anything but NASG/NASGabor
+
+        self.model.gaussians.initialize_from_point_cloud(initial_gaussians)
+        self.model.gaussians.training_setup(self, radius)
+        if self.DENSIFICATION_MODE == 'adc':
+            self.model.gaussians.reset_densification_info(self.ADC.USE_ABS_GRAD)
+        if self.DENSIFICATION_MODE in ('evil', 'confidence'):
+            self.model.gaussians.reset_relocation_scores()
+            self.model.gaussians.reset_densification_info(use_abs_grad=True)
+            self.model.gaussians.reset_structural_errors()
+        if self.FILTER_3D.USE:
+            self.model.gaussians.setup_3d_filter(self.FILTER_3D, dataset)
+        if self.model.ppisp is not None:
+            self.model.ppisp.initialize(dataset, self.NUM_ITERATIONS)
+        self.loss = EViLLoss(loss_config=self.LOSS, model=self.model, downsampling=self.ERROR_VOLUME.DOWNSAMPLING)
+
+        if self.model.error_volume is None:
+            return
+        # the error volume starts from the same point cloud, subsampled to its own cap
+        if point_cloud.n_points > self.ERROR_VOLUME.MAX_PRIMITIVES:
+            Logger.log_info(f'subsampling the error volume point cloud from {point_cloud.n_points:,} to {self.ERROR_VOLUME.MAX_PRIMITIVES:,} points')
+            indices = farthest_point_sampling(point_cloud.positions, self.ERROR_VOLUME.MAX_PRIMITIVES)
+            point_cloud = BasicPointCloud(point_cloud.positions[indices])
+        self.model.error_volume.initialize_from_point_cloud(point_cloud)
+        self.model.error_volume.training_setup(self.ERROR_VOLUME.OPTIMIZER, radius)
+        self.model.error_volume.set_max_scale(0.03 * radius)
+        self.model.error_volume.reset_densification_info()
+        if self.ERROR_VOLUME.DENSIFICATION_MODE == 'confidence':
+            self.model.error_volume.setup_confidence_densification()
+        if self.ERROR_VOLUME.USE_3D_FILTER:
+            self.model.error_volume.compute_3d_filter(dataset, self.ERROR_VOLUME.DOWNSAMPLING)
+
+    @training_callback(priority=120, start_iteration='LOSS.REGULARIZATION_END_ITERATION', end_iteration='LOSS.REGULARIZATION_END_ITERATION')
+    @torch.no_grad()
+    def disable_regularization(self, *_) -> None:
+        """Disable opacity and scale regularization after evil and confidence-aware densification."""
+        if self.DENSIFICATION_MODE in ('evil', 'confidence'):
+            self.loss.update_loss_weight('OPACITY_REGULARIZATION', 0.0)
+            self.loss.update_loss_weight('SCALE_REGULARIZATION', 0.0)
+
+    @training_callback(priority=110, start_iteration=1000, iteration_stride=1000)
+    @torch.no_grad()
+    def increase_appearance_degree(self, *_) -> None:
+        """Increase the used appearance degree up to the maximum."""
+        self.model.gaussians.increase_appearance_degree()
+
+    @training_callback(priority=100, start_iteration='DENSIFICATION_START_ITERATION', end_iteration='DENSIFICATION_END_ITERATION', iteration_stride='DENSIFICATION_INTERVAL')
+    @torch.no_grad()
+    def densify(self, iteration: int, dataset: 'BaseDataset') -> None:
+        """Apply densification."""
+        if self.DENSIFICATION_MODE == 'mcmc':
+            self.model.gaussians.mcmc_densification(
+                min_opacity=self.DENSIFICATION_MIN_OPACITY,
+                cap_max=self.MAX_PRIMITIVES,
+            )
+        elif self.DENSIFICATION_MODE == 'evil':
+            self.model.gaussians.evil_densification(
+                min_opacity=self.DENSIFICATION_MIN_OPACITY,
+                cap_max=self.MAX_PRIMITIVES,
+                iteration=iteration,
+                relocate=(iteration - self.DENSIFICATION_START_ITERATION) % self.EVIL.RELOCATION_INTERVAL == 0,
+            )
+        elif self.DENSIFICATION_MODE == 'confidence':
+            self.model.gaussians.confidence_densification(
+                min_opacity=self.DENSIFICATION_MIN_OPACITY,
+                cap_max=self.MAX_PRIMITIVES,
+                iteration=iteration,
+                relocate=(iteration - self.DENSIFICATION_START_ITERATION) % self.CONFIDENCE.RELOCATION_INTERVAL == 0,
+            )
+        else:
+            self.model.gaussians.adaptive_density_control(
+                grad_threshold=self.ADC.GRAD_THRESHOLD,
+                min_opacity=self.DENSIFICATION_MIN_OPACITY,
+                prune_large_gaussians=iteration > self.ADC.OPACITY_RESET_INTERVAL,
+            )
+
+            if self.ADC.SPEEDYSPLAT_PRUNING.USE and self.ADC.SPEEDYSPLAT_PRUNING.START_ITERATION <= iteration < self.ADC.SPEEDYSPLAT_PRUNING.END_ITERATION and iteration % self.ADC.SPEEDYSPLAT_PRUNING.INTERVAL == 0:
+                # Soft Pruning (see https://github.com/j-alex-hanson/speedy-splat/blob/e480b2c3944e4aac4e251307216fe1b8d6a0afc3/train.py#L178-L188)
+                scores = self.renderer.compute_pruning_scores(dataset.train())
+                self.model.gaussians.importance_pruning(scores, pruning_ratio=self.ADC.SPEEDYSPLAT_PRUNING.SOFT_PRUNING_RATIO)
+
+            if iteration < self.DENSIFICATION_END_ITERATION:
+                self.model.gaussians.reset_densification_info(self.ADC.USE_ABS_GRAD)
+        if self.model.error_volume is not None:
+            if self.ERROR_VOLUME.DENSIFICATION_MODE == 'confidence':
+                self.model.error_volume.confidence_densification(
+                    min_opacity=0.0001,
+                    cap_max=self.ERROR_VOLUME.MAX_PRIMITIVES,
+                    iteration=iteration,
+                    relocate=(iteration - self.DENSIFICATION_START_ITERATION) % self.EVIL.RELOCATION_INTERVAL == 0,
+                )
+            else:
+                self.model.error_volume.mcmc_densification(min_opacity=0.0001, cap_max=self.ERROR_VOLUME.MAX_PRIMITIVES)
+        if self.requires_empty_cache:
+            torch.cuda.empty_cache()
+        if self.FILTER_3D.USE:
+            self.model.gaussians.compute_3d_filter(dataset.train())
+        if self.model.error_volume is not None and self.ERROR_VOLUME.USE_3D_FILTER:
+            self.model.error_volume.compute_3d_filter(dataset.train(), self.ERROR_VOLUME.DOWNSAMPLING)
+
+    @training_callback(priority=99, end_iteration='MORTON_ORDERING_END_ITERATION', iteration_stride='MORTON_ORDERING_INTERVAL')
+    @torch.no_grad()
+    def morton_ordering(self, *_) -> None:
+        """Apply morton ordering to all Gaussian and error volume parameters and their optimizer states."""
+        self.model.gaussians.apply_morton_ordering()
+        if self.model.error_volume is not None:
+            self.model.error_volume.apply_morton_ordering()
+
+    @training_callback(active='FILTER_3D.USE', priority=95, start_iteration='DENSIFICATION_END_ITERATION', iteration_stride=100)
+    @torch.no_grad()
+    def recompute_3d_filter(self, iteration: int, dataset: 'BaseDataset') -> None:
+        """Recompute 3D filter."""
+        if self.DENSIFICATION_END_ITERATION < iteration < self.NUM_ITERATIONS - 100:
+            self.model.gaussians.compute_3d_filter(dataset.train())
+
+    @training_callback(active='ERROR_VOLUME.USE_3D_FILTER', priority=95, start_iteration='DENSIFICATION_END_ITERATION', iteration_stride=100)
+    @torch.no_grad()
+    def recompute_error_volume_3d_filter(self, iteration: int, dataset: 'BaseDataset') -> None:
+        """Recompute the error volume's 3D filter."""
+        if self.model.error_volume is not None and self.DENSIFICATION_END_ITERATION < iteration < self.NUM_ITERATIONS - 100:
+            self.model.error_volume.compute_3d_filter(dataset.train(), self.ERROR_VOLUME.DOWNSAMPLING)
+
+    @training_callback(priority=90, start_iteration='ADC.OPACITY_RESET_INTERVAL', end_iteration='DENSIFICATION_END_ITERATION', iteration_stride='ADC.OPACITY_RESET_INTERVAL')
+    @torch.no_grad()
+    def reset_opacities(self, *_) -> None:
+        """Reset opacities."""
+        if self.DENSIFICATION_MODE == 'adc':
+            self.model.gaussians.reset_opacities()
+
+    @training_callback(priority=90, start_iteration='ADC.EXTRA_OPACITY_RESET_ITERATION', end_iteration='ADC.EXTRA_OPACITY_RESET_ITERATION')
+    @torch.no_grad()
+    def reset_opacities_extra(self, _, dataset: 'BaseDataset') -> None:
+        """Reset opacities one additional time when using a white background."""
+        # original implementation only supports black or white background, this is an attempt to make it work with any color
+        if self.DENSIFICATION_MODE == 'adc' and dataset.default_camera.background_color.sum() != 0.0:
+            Logger.log_info('resetting opacities one additional time because using non-black background')
+            self.model.gaussians.reset_opacities()
+
+    @training_callback(priority=80)
+    def training_iteration(self, iteration: int, dataset: 'BaseDataset') -> None:
+        """Performs a training step."""
+        # init modes
+        self.model.train()
+        dataset.train()
+        self.loss.train()
+        # update learning rate
+        self.model.gaussians.update_learning_rate(iteration + 1)
+        if self.model.error_volume is not None:
+            self.model.error_volume.update_learning_rate(iteration + 1)
+        # get random view
+        view = self.train_sampler.get(dataset=dataset)['view']
+        # evil and confidence-aware densification: statistics while densifying, color initialization until the last relocated Gaussians expire
+        relocation_densification = self.DENSIFICATION_MODE in ('evil', 'confidence')
+        densifying = iteration < self.DENSIFICATION_END_ITERATION
+        color_initialization_iterations = self.EVIL.COLOR_INITIALIZATION_ITERATIONS if self.DENSIFICATION_MODE == 'evil' else self.CONFIDENCE.COLOR_INITIALIZATION_ITERATIONS
+        initializing_colors = relocation_densification and iteration <= self.DENSIFICATION_END_ITERATION + color_initialization_iterations
+        if initializing_colors:
+            color_init_candidates = self.model.gaussians.color_init_candidates()
+            visibility_counts = self.model.gaussians.densification_info[0, color_init_candidates]
+        # render
+        bg_color = torch.rand_like(view.camera.background_color) if self.USE_RANDOM_BACKGROUND_COLOR else view.camera.background_color
+        structural_error_map = torch.empty((view.camera.height, view.camera.width), dtype=torch.float32, device='cuda') if relocation_densification and densifying else None
+        image, confidence, optical_depth = self.renderer.render_image_training(
+            view=view,
+            update_densification_info=(self.DENSIFICATION_MODE == 'adc' and densifying) or initializing_colors,
+            bg_color=bg_color,
+            update_error_volume_densification_info=self.ERROR_VOLUME.DENSIFICATION_MODE == 'confidence' and densifying,
+            structural_error_map=structural_error_map,
+            downsampling=self.ERROR_VOLUME.DOWNSAMPLING,
+        )
+        # calculate loss
+        # compose gt with background color if needed  # FIXME: integrate into data model
+        rgb_gt = view.rgb
+        if (alpha_gt := view.alpha) is not None:
+            rgb_gt = apply_background_color(rgb_gt, alpha_gt, bg_color)
+        if self.DENSIFICATION_MODE == 'evil' and structural_error_map is not None:
+            # the rendered error volume is accumulated per Gaussian in the backward pass
+            structural_error_map.copy_(torch.nn.functional.interpolate(optical_depth.detach()[None], size=structural_error_map.shape, mode='bilinear')[0, 0])
+        loss = self.loss(image, rgb_gt, optical_depth, confidence=confidence if iteration >= 500 else None,
+                         structural_error_map=structural_error_map if self.DENSIFICATION_MODE == 'confidence' else None)  # confidence weighting from 500 on
+        # backward
+        loss.backward()
+        if initializing_colors:
+            self.model.gaussians.initialize_colors(view, rgb_gt, iteration, color_init_candidates, visibility_counts, color_initialization_iterations)
+        # optimizer step
+        self.model.gaussians.optimizer_step()
+        if self.PARAMETER_EMA.DECAY > 0.0 and iteration >= self.PARAMETER_EMA.START_ITERATION:
+            self.model.gaussians.update_parameter_ema(self.PARAMETER_EMA.DECAY)
+        self.model.gaussians.post_optimizer_step(inject_noise=self.DENSIFICATION_MODE == 'mcmc' and self.MCMC.ADD_NOISE)
+        if self.model.ppisp is not None:
+            self.model.ppisp.step()
+        if self.model.error_volume is not None:
+            self.model.error_volume.optimizer_step()
+            self.model.error_volume.post_optimizer_step(inject_noise=self.ERROR_VOLUME.INJECT_NOISE)
+
+    @training_callback(active='ADC.SPEEDYSPLAT_PRUNING.USE', priority=70, start_iteration='ADC.SPEEDYSPLAT_PRUNING.START_ITERATION', end_iteration='ADC.SPEEDYSPLAT_PRUNING.END_ITERATION', iteration_stride='ADC.SPEEDYSPLAT_PRUNING.INTERVAL')
+    @torch.no_grad()
+    def hard_pruning(self, iteration: int, dataset: 'BaseDataset') -> None:
+        """Speedy-Splat Hard Pruning (see https://github.com/j-alex-hanson/speedy-splat/blob/e480b2c3944e4aac4e251307216fe1b8d6a0afc3/train.py#L202-L213)."""
+        if self.DENSIFICATION_MODE == 'adc' and iteration >= self.DENSIFICATION_END_ITERATION + self.DENSIFICATION_INTERVAL:
+            scores = self.renderer.compute_pruning_scores(dataset.train())
+            self.model.gaussians.importance_pruning(scores, pruning_ratio=self.ADC.SPEEDYSPLAT_PRUNING.HARD_PRUNING_RATIO)
+
+    @training_callback(active='WANDB.ACTIVATE', priority=10, iteration_stride='WANDB.INTERVAL')
+    @torch.no_grad()
+    def log_wandb(self, iteration: int, dataset: 'BaseDataset') -> None:
+        """Adds Gaussian count and error volume primitive count and mass to default Weights & Biases logging."""
+        Framework.wandb.log({
+            '#Gaussians': self.model.gaussians.means.shape[0]
+        }, step=iteration)
+        if self.model.error_volume is not None:
+            Framework.wandb.log({
+                '#Primitives_Error_Volume': self.model.error_volume.n_primitives,
+                'Total_Mass_Error_Volume': self.model.error_volume.masses.sum().item(),
+            }, step=iteration)
+        # default logging
+        super().log_wandb(iteration, dataset)
+
+    @post_training_callback(priority=1000)
+    @torch.no_grad()
+    def finalize(self, _, dataset: 'BaseDataset') -> None:
+        """Clean up after training."""
+        self.model.gaussians.apply_parameter_ema()
+        if self.model.error_volume is not None:
+            self.model.error_volume.training_cleanup()
+        n_gaussians = self.model.gaussians.training_cleanup(min_opacity=self.MIN_OPACITY_AFTER_TRAINING)
+        Logger.log_info(f'final number of Gaussians: {n_gaussians:,}')
+        with open(str(self.output_directory / 'n_gaussians.txt'), 'w') as n_gaussians_file:
+            n_gaussians_file.write(
+                f'Final number of Gaussians: {n_gaussians:,}\n\n'
+                f'N_Gaussians:{n_gaussians}'
+            )
+        if self.model.ppisp is not None and self.model.ppisp.config.controller_distillation:
+            with torch.enable_grad():
+                self.model.train()
+                dataset.train()
+                self.loss.train()
+                self.loss.update_loss_weight('OPACITY_REGULARIZATION', 0.0)
+                self.loss.update_loss_weight('SCALE_REGULARIZATION', 0.0)
+                self.loss.update_loss_weight('L2_Error_Volume', 0.0)
+                self.loss.update_loss_weight('MASS_REGULARIZATION_Error_Volume', 0.0)
+                for _ in Logger.log_progress(range(self.model.ppisp.config.controller_training_steps), desc='distilling PPISP controller'):
+                    # get random view
+                    view = self.train_sampler.get(dataset=dataset)['view']
+                    # render
+                    image = self.renderer.ppisp_controller_distillation(view=view)
+                    # calculate loss
+                    # compose gt with background color if needed  # FIXME: integrate into data model
+                    rgb_gt = view.rgb
+                    if (alpha_gt := view.alpha) is not None:
+                        rgb_gt = apply_background_color(rgb_gt, alpha_gt, view.camera.background_color)
+                    loss = self.loss(image, rgb_gt)
+                    # backward
+                    loss.backward()
+                    # optimizer step
+                    self.model.ppisp.step()
+            self.model.ppisp.create_report(self.output_directory)

@@ -1,0 +1,284 @@
+#include "forward.h"
+#include "kernels_forward.cuh"
+#include "buffer_utils.h"
+#include "rasterization_config.h"
+#include "rtc_preprocess.h"
+#include "utils.h"
+#include <cub/cub.cuh>
+#include <functional>
+
+// sorting is done separately for depth and tile as proposed in https://github.com/m-schuetz/Splatshop
+std::tuple<int, int, int> evil::rasterization::forward(
+    std::function<char* (size_t)> resize_primitive_buffers,
+    std::function<char* (size_t)> resize_tile_buffers,
+    std::function<char* (size_t)> resize_instance_buffers,
+    std::function<char* (size_t)> resize_bucket_buffers,
+    tcnn::CudaRtcKernel* rtc_preprocess,
+    const float3* means,
+    const float3* scales,
+    const float4* rotations,
+    const float* opacities,
+    const AppearanceInputs& appearance,
+    const float* confidences,
+    const float4* w2c,
+    const float3* cam_position,
+    const float3* bg_color,
+    float* image,
+    float* confidence_map,
+    float* depth_stats,
+    const int n_primitives,
+    const int appearance_degree,
+    const int width,
+    const int height,
+    const float focal_x,
+    const float focal_y,
+    const float center_x,
+    const float center_y,
+    const float near_plane,
+    const float far_plane,
+    const bool proper_antialiasing,
+    const bool eval3d,
+    const bool render_base,
+    const cudaStream_t stream)
+{
+    const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
+    const dim3 block(config::tile_width, config::tile_height, 1);
+    const int n_tiles = grid.x * grid.y;
+    const int end_bit = extract_end_bit(n_tiles - 1);
+
+    char* tile_buffers_blob = resize_tile_buffers(required<TileBuffers>(n_tiles));
+    TileBuffers tile_buffers = TileBuffers::from_blob(tile_buffers_blob, n_tiles);
+
+    cudaMemsetAsync(tile_buffers.instance_ranges, 0, sizeof(uint2) * n_tiles, stream);
+
+    char* primitive_buffers_blob = resize_primitive_buffers(required<PrimitiveBuffers>(n_primitives, eval3d));
+    PrimitiveBuffers primitive_buffers = PrimitiveBuffers::from_blob(primitive_buffers_blob, n_primitives, eval3d);
+
+    cudaMemsetAsync(primitive_buffers.counters, 0, sizeof(uint2), stream);
+
+    launch_rtc_preprocess(
+        rtc_preprocess,
+        means,
+        scales,
+        rotations,
+        opacities,
+        appearance,
+        w2c,
+        cam_position,
+        primitive_buffers,
+        n_primitives,
+        appearance_degree,
+        grid,
+        width,
+        height,
+        focal_x,
+        focal_y,
+        center_x,
+        center_y,
+        near_plane,
+        far_plane,
+        proper_antialiasing,
+        render_base,
+        stream
+    );
+    CHECK_CUDA(config::debug, "preprocess")
+
+    uint2 counters;
+    cudaMemcpyAsync(&counters, primitive_buffers.counters, sizeof(uint2), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    const int n_visible_primitives = counters.x;
+    const int n_instances = counters.y;
+
+    cub::DeviceRadixSort::SortPairs(
+        primitive_buffers.cub_workspace,
+        primitive_buffers.cub_workspace_size,
+        primitive_buffers.depth_keys,
+        primitive_buffers.primitive_indices,
+        n_visible_primitives,
+        0, sizeof(uint) * 8,
+        stream
+    );
+    CHECK_CUDA(config::debug, "cub::DeviceRadixSort::SortPairs (depth)")
+
+    kernels::apply_depth_ordering_cu<<<div_round_up(n_visible_primitives, config::block_size_apply_depth_ordering), config::block_size_apply_depth_ordering, 0, stream>>>(
+        primitive_buffers.primitive_indices.Current(),
+        primitive_buffers.n_touched_tiles,
+        primitive_buffers.offset,
+        n_visible_primitives
+    );
+    CHECK_CUDA(config::debug, "apply_depth_ordering")
+
+    cub::DeviceScan::ExclusiveSum(
+        primitive_buffers.cub_workspace,
+        primitive_buffers.cub_workspace_size,
+        primitive_buffers.offset,
+        primitive_buffers.offset,
+        n_visible_primitives,
+        stream
+    );
+    CHECK_CUDA(config::debug, "cub::DeviceScan::ExclusiveSum (primitive_buffers.offset)")
+
+    // with 16x16 tiles, 16 bit keys are sufficient for up to 16M pixels, i.e., 4Kx4K images
+    // beyond that, 32 bit keys are needed and for best performance, we template the remaining rasterization steps
+    // note that with c++20 one could use a templated lambda to improve readability here
+    int n_buckets, instance_primitive_indices_selector;
+    #define DIFF_RASTERIZE_ARGS \
+        resize_instance_buffers, \
+        resize_bucket_buffers, \
+        primitive_buffers, \
+        tile_buffers, \
+        grid, \
+        block, \
+        confidences, \
+        bg_color, \
+        image, \
+        confidence_map, \
+        depth_stats, \
+        stream, \
+        n_visible_primitives, \
+        n_instances, \
+        n_tiles, \
+        end_bit, \
+        width, \
+        height, \
+        focal_x, \
+        focal_y, \
+        center_x, \
+        center_y, \
+        near_plane, \
+        far_plane, \
+        eval3d, \
+        n_buckets, \
+        instance_primitive_indices_selector
+    if (end_bit <= 16) diff_rasterize<ushort>(DIFF_RASTERIZE_ARGS);
+    else diff_rasterize<uint>(DIFF_RASTERIZE_ARGS);
+    #undef DIFF_RASTERIZE_ARGS
+
+    return {n_instances, n_buckets, instance_primitive_indices_selector};
+}
+
+template <typename KeyT>
+void evil::rasterization::diff_rasterize(
+    std::function<char* (size_t)>& resize_instance_buffers,
+    std::function<char* (size_t)>& resize_bucket_buffers,
+    PrimitiveBuffers& primitive_buffers,
+    TileBuffers& tile_buffers,
+    const dim3& grid,
+    const dim3& block,
+    const float* confidences,
+    const float3* bg_color,
+    float* image,
+    float* confidence_map,
+    float* depth_stats,
+    const cudaStream_t stream,
+    const int n_visible_primitives,
+    const int n_instances,
+    const int n_tiles,
+    const int end_bit,
+    const int width,
+    const int height,
+    const float focal_x,
+    const float focal_y,
+    const float center_x,
+    const float center_y,
+    const float near_plane,
+    const float far_plane,
+    const bool eval3d,
+    int& n_buckets,
+    int& instance_primitive_indices_selector)
+{
+    char* instance_buffers_blob = resize_instance_buffers(required<InstanceBuffers<KeyT>>(n_instances, end_bit));
+    InstanceBuffers<KeyT> instance_buffers = InstanceBuffers<KeyT>::from_blob(instance_buffers_blob, n_instances, end_bit);
+
+    kernels::create_instances_cu<KeyT><<<div_round_up(n_visible_primitives, config::block_size_create_instances), config::block_size_create_instances, 0, stream>>>(
+        primitive_buffers.primitive_indices.Current(),
+        primitive_buffers.offset,
+        primitive_buffers.screen_bounds,
+        primitive_buffers.mean2d,
+        primitive_buffers.conic_opacity,
+        instance_buffers.keys.Current(),
+        instance_buffers.primitive_indices.Current(),
+        grid.x,
+        n_visible_primitives
+    );
+    CHECK_CUDA(config::debug, "create_instances")
+
+    cub::DeviceRadixSort::SortPairs(
+        instance_buffers.cub_workspace,
+        instance_buffers.cub_workspace_size,
+        instance_buffers.keys,
+        instance_buffers.primitive_indices,
+        n_instances,
+        0, end_bit,
+        stream
+    );
+    CHECK_CUDA(config::debug, "cub::DeviceRadixSort::SortPairs (tile)")
+
+    instance_primitive_indices_selector = instance_buffers.primitive_indices.selector;
+
+    if (n_instances > 0) {
+        kernels::extract_instance_ranges_cu<KeyT><<<div_round_up(n_instances, config::block_size_extract_instance_ranges), config::block_size_extract_instance_ranges, 0, stream>>>(
+            instance_buffers.keys.Current(),
+            tile_buffers.instance_ranges,
+            n_instances
+        );
+        CHECK_CUDA(config::debug, "extract_instance_ranges")
+    }
+
+    kernels::forward::extract_bucket_counts<<<div_round_up(n_tiles, config::block_size_extract_bucket_counts), config::block_size_extract_bucket_counts, 0, stream>>>(
+        tile_buffers.instance_ranges,
+        tile_buffers.n_buckets,
+        n_tiles
+    );
+    CHECK_CUDA(config::debug, "extract_bucket_counts")
+
+    cub::DeviceScan::InclusiveSum(
+        tile_buffers.cub_workspace,
+        tile_buffers.cub_workspace_size,
+        tile_buffers.n_buckets,
+        tile_buffers.buckets_offset,
+        n_tiles,
+        stream
+    );
+    CHECK_CUDA(config::debug, "cub::DeviceScan::InclusiveSum (tile_buffers.n_buckets)")
+
+    n_buckets = n_instances / 32 + n_tiles;
+
+    char* bucket_buffers_blob = resize_bucket_buffers(required<BucketBuffers>(n_buckets));
+    BucketBuffers bucket_buffers = BucketBuffers::from_blob(bucket_buffers_blob, n_buckets);
+
+    const auto blend_kernel = eval3d ? kernels::forward::blend_cu<true> : kernels::forward::blend_cu<false>;
+    blend_kernel<<<grid, block, 0, stream>>>(
+        tile_buffers.instance_ranges,
+        tile_buffers.buckets_offset,
+        instance_buffers.primitive_indices.Current(),
+        primitive_buffers.screen_bounds,
+        primitive_buffers.mean2d,
+        primitive_buffers.conic_opacity,
+        primitive_buffers.color,
+        primitive_buffers.depth,
+        primitive_buffers.MT1,
+        primitive_buffers.MT2,
+        primitive_buffers.MT3,
+        confidences,
+        bg_color,
+        image,
+        confidence_map,
+        depth_stats,
+        tile_buffers.final_transmittances,
+        tile_buffers.max_n_processed,
+        tile_buffers.n_processed,
+        bucket_buffers.tile_index,
+        bucket_buffers.color_transmittance,
+        width,
+        height,
+        grid.x,
+        1.0f / focal_x,
+        1.0f / focal_y,
+        (0.5f - center_x) / focal_x,
+        (0.5f - center_y) / focal_y,
+        near_plane,
+        far_plane
+    );
+    CHECK_CUDA(config::debug, "blend")
+}

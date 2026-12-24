@@ -1,0 +1,3 @@
+[submodule "EViLCudaBackend/tiny-cuda-nn"]
+	path = EViLCudaBackend/tiny-cuda-nn
+	url = ../../NVlabs/tiny-cuda-nn

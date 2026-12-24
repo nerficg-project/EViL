@@ -1,0 +1,76 @@
+#pragma once
+
+#include "appearance_params.h"
+#include "buffer_utils.h"
+#include "helper_math.h"
+#include <functional>
+#include <tuple>
+
+namespace tcnn { class CudaRtcKernel; }
+
+namespace evil::rasterization {
+
+    std::tuple<int, int, int> forward(
+        std::function<char* (size_t)> resize_primitive_buffers,
+        std::function<char* (size_t)> resize_tile_buffers,
+        std::function<char* (size_t)> resize_instance_buffers,
+        std::function<char* (size_t)> resize_bucket_buffers,
+        tcnn::CudaRtcKernel* rtc_preprocess,
+        const float3* means,
+        const float3* scales,
+        const float4* rotations,
+        const float* opacities,
+        const AppearanceInputs& appearance,
+        const float* confidences,
+        const float4* w2c,
+        const float3* cam_position,
+        const float3* bg_color,
+        float* image,
+        float* confidence_map,
+        float* depth_stats,
+        const int n_primitives,
+        const int appearance_degree,
+        const int width,
+        const int height,
+        const float focal_x,
+        const float focal_y,
+        const float center_x,
+        const float center_y,
+        const float near_plane,
+        const float far_plane,
+        const bool proper_antialiasing,
+        const bool eval3d,
+        const bool render_base,
+        const cudaStream_t stream);
+
+    template <typename KeyT>
+    void diff_rasterize(
+        std::function<char* (size_t)>& resize_instance_buffers,
+        std::function<char* (size_t)>& resize_bucket_buffers,
+        PrimitiveBuffers& primitive_buffers,
+        TileBuffers& tile_buffers,
+        const dim3& grid,
+        const dim3& block,
+        const float* confidences,
+        const float3* bg_color,
+        float* image,
+        float* confidence_map,
+        float* depth_stats,
+        const cudaStream_t stream,
+        const int n_visible_primitives,
+        const int n_instances,
+        const int n_tiles,
+        const int end_bit,
+        const int width,
+        const int height,
+        const float focal_x,
+        const float focal_y,
+        const float center_x,
+        const float center_y,
+        const float near_plane,
+        const float far_plane,
+        const bool eval3d,
+        int& n_buckets,
+        int& instance_primitive_indices_selector);
+
+}
