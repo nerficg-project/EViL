@@ -7,19 +7,16 @@ import torchmetrics
 
 from Framework import ConfigParameterList
 from Optim.Losses.Base import BaseLoss
-from Thirdparty.FusedSSIM import FusedSSIMMap
 from Methods.EViL.Model import EViLModel
+from CudaUtils.GaussianSplattingLoss import gaussian_splatting_loss
 
 
-def compute_error_volume_target(input: torch.Tensor, target: torch.Tensor, loss_config: ConfigParameterList, downsampling: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Returns the per-pixel L1 and DSSIM maps and the error map (the detached per-pixel color loss, averaged over downsampling x downsampling pixels)."""
-    l1_map = torch.nn.functional.l1_loss(input, target, reduction='none')
-    dssim_map = 1.0 - FusedSSIMMap.apply(0.01 ** 2, 0.03 ** 2, input[None].contiguous(), target[None], 'same', True)[0]
-    error_map = loss_config.LAMBDA_L1 * l1_map.detach() + loss_config.LAMBDA_DSSIM * dssim_map.detach()
-    error_map = error_map.mean(dim=0, keepdim=True)
+def compute_error_volume_target(l1_map: torch.Tensor, dssim_map: torch.Tensor, loss_config: ConfigParameterList, downsampling: int) -> torch.Tensor:
+    """Returns the error map (the per-pixel color loss, averaged over downsampling x downsampling pixels)."""
+    error_map = (loss_config.LAMBDA_L1 * l1_map + loss_config.LAMBDA_DSSIM * dssim_map)[None]
     if downsampling > 1:
         error_map = torch.nn.functional.avg_pool2d(error_map, downsampling, ceil_mode=True)
-    return l1_map, dssim_map, error_map
+    return error_map
 
 
 def confidence_regularization(confidence: torch.Tensor | None) -> torch.Tensor:
@@ -33,8 +30,8 @@ class EViLLoss(BaseLoss):
     def __init__(self, loss_config: ConfigParameterList, model: EViLModel, downsampling: int) -> None:
         super().__init__()
         self.error_volume_target = partial(compute_error_volume_target, loss_config=loss_config, downsampling=downsampling)
-        self.add_loss_metric('L1_Color', torch.mean, loss_config.LAMBDA_L1)
-        self.add_loss_metric('DSSIM_Color', torch.mean, loss_config.LAMBDA_DSSIM)
+        self.add_loss_metric('L1_Color', lambda l1: l1, loss_config.LAMBDA_L1)
+        self.add_loss_metric('DSSIM_Color', lambda dssim: dssim, loss_config.LAMBDA_DSSIM)
         self.add_loss_metric('OPACITY_REGULARIZATION', model.gaussians.opacity_regularization_loss, loss_config.LAMBDA_OPACITY_REGULARIZATION)
         self.add_loss_metric('SCALE_REGULARIZATION', model.gaussians.scale_regularization_loss, loss_config.LAMBDA_SCALE_REGULARIZATION)
         if model.gaussians.confidences is None:
@@ -51,16 +48,15 @@ class EViLLoss(BaseLoss):
 
     def forward(self, input: torch.Tensor, target: torch.Tensor, optical_depth: torch.Tensor | None = None, confidence: torch.Tensor | None = None, structural_error_map: torch.Tensor | None = None) -> torch.Tensor:
         """A given confidence map weights the color loss, a given structural error map is filled with the per-pixel DSSIM."""
-        l1_map, dssim_map, error_map = self.error_volume_target(input, target)
-        if structural_error_map is not None:
-            structural_error_map.copy_(dssim_map.detach().mean(dim=0).clamp_min(0.0))
         if confidence is not None:
             confidence = confidence.clamp(1e-3, 5.0)
-            l1_map = l1_map * confidence
-            dssim_map = dssim_map * confidence
+        l1_map = torch.empty_like(input[0]) if optical_depth is not None else None
+        dssim_map = torch.empty_like(input[0]) if optical_depth is not None and structural_error_map is None else structural_error_map
+        l1, dssim = gaussian_splatting_loss(input, target, confidence, l1_map, dssim_map)
+        error_map = self.error_volume_target(l1_map, dssim_map) if optical_depth is not None else None
         return super().forward({
-            'L1_Color': {'input': l1_map},
-            'DSSIM_Color': {'input': dssim_map},
+            'L1_Color': {'l1': l1},
+            'DSSIM_Color': {'dssim': dssim},
             'OPACITY_REGULARIZATION': {},
             'SCALE_REGULARIZATION': {},
             'CONFIDENCE_REGULARIZATION': {'confidence': confidence},
