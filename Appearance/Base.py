@@ -187,7 +187,8 @@ class AppearanceModel(torch.nn.Module):
         """Computes the current appearance learning rates for the given iteration, scaled by the given factor."""
         for param_group in self.optimizer.param_groups:
             scheduler = self._lr_schedulers.get(param_group['name'])
-            param_group['lr'] = (scheduler(iteration) if scheduler is not None else param_group.setdefault('base_lr', param_group['lr'])) * factor
+            lr = scheduler(iteration) if scheduler is not None else param_group.setdefault('base_lr', param_group['lr'])
+            param_group['lr'] = [column_lr * factor for column_lr in lr] if isinstance(lr, list) else lr * factor
 
     def optimizer_step(self) -> None:
         """Performs an optimizer step on the appearance parameters."""
