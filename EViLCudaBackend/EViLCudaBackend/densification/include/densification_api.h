@@ -25,4 +25,20 @@ namespace evil::densification {
         const int n_samples,
         const int start_idx);
 
+    std::tuple<torch::Tensor, torch::Tensor>
+    color_initialization_targets_wrapper(
+        const torch::Tensor& candidates,
+        const torch::Tensor& visible,
+        const torch::Tensor& means,
+        const torch::Tensor& raw_scales,
+        torch::Tensor& color_init_iterations,
+        const torch::Tensor& w2c,
+        const torch::Tensor& rgb_gt,
+        const float focal_x,
+        const float focal_y,
+        const float center_x,
+        const float center_y,
+        const int iteration,
+        const int n_iterations);
+
 }

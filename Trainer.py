@@ -107,7 +107,7 @@ from Optim.point_cloud_utils import compute_dense_point_cloud
         DECAY=0.999,  # 0.0 disables the average
         START_ITERATION=25_001,  # after the last densification and Morton ordering
     ),
-    ERROR_VOLUME=Framework.ConfigParameterList(  # reconstructed throughout training (its densification follows the densification schedule above), saved with the model, rendered at inference
+    ERROR_VOLUME=Framework.ConfigParameterList(  # reconstructed until the last densification (its own densification follows the schedule above), saved with the model, rendered at inference
         DENSIFICATION_MODE='confidence',  # 'mcmc': relocation of dead primitives and growth sampled by opacity; 'confidence': relocation by the least explained error and growth sampled by the gradient rank
         MAX_PRIMITIVES=1_000_000,  # cap for the densification of the error volume
         INJECT_NOISE=False,  # opacity-gated position noise of MCMC (https://arxiv.org/abs/2404.09591) for the error volume
@@ -249,6 +249,13 @@ class EViLTrainer(GuiTrainer):
             self.loss.update_loss_weight('OPACITY_REGULARIZATION', 0.0)
             self.loss.update_loss_weight('SCALE_REGULARIZATION', 0.0)
 
+    @training_callback(priority=120, start_iteration='DENSIFICATION_END_ITERATION', end_iteration='DENSIFICATION_END_ITERATION')
+    @torch.no_grad()
+    def disable_error_volume_losses(self, *_) -> None:
+        """Disable the loss terms of the error volume, which is only updated while densifying."""
+        self.loss.update_loss_weight('L2_Error_Volume', 0.0)
+        self.loss.update_loss_weight('MASS_REGULARIZATION_Error_Volume', 0.0)
+
     @training_callback(priority=110, start_iteration=1000, iteration_stride=1000)
     @torch.no_grad()
     def increase_appearance_degree(self, *_) -> None:
@@ -292,7 +299,11 @@ class EViLTrainer(GuiTrainer):
 
             if iteration < self.DENSIFICATION_END_ITERATION:
                 self.model.gaussians.reset_densification_info(use_abs_grad=self.ADC.USE_ABS_GRAD)
-        if self.model.error_volume is not None:
+        if self.DENSIFICATION_MODE in ('evil', 'confidence'):
+            # color initialization still needs visibility info after the last step but we can skip absolute gradients
+            self.model.gaussians.reset_densification_info(use_abs_grad=iteration < self.DENSIFICATION_END_ITERATION)
+            self.model.gaussians.reset_structural_errors()
+        if self.model.error_volume is not None and iteration < self.DENSIFICATION_END_ITERATION:
             if self.ERROR_VOLUME.DENSIFICATION_MODE == 'confidence':
                 self.model.error_volume.confidence_densification(
                     min_opacity=0.0001,
@@ -306,7 +317,7 @@ class EViLTrainer(GuiTrainer):
             torch.cuda.empty_cache()
         if self.FILTER_3D.USE:
             self.model.gaussians.compute_3d_filter(dataset.train())
-        if self.model.error_volume is not None and self.ERROR_VOLUME.USE_3D_FILTER:
+        if self.model.error_volume is not None and self.ERROR_VOLUME.USE_3D_FILTER and iteration < self.DENSIFICATION_END_ITERATION:
             self.model.error_volume.compute_3d_filter(dataset.train(), self.ERROR_VOLUME.DOWNSAMPLING)
 
     @training_callback(priority=99, end_iteration='MORTON_ORDERING_END_ITERATION', iteration_stride='MORTON_ORDERING_INTERVAL')
@@ -323,13 +334,6 @@ class EViLTrainer(GuiTrainer):
         """Recompute 3D filter."""
         if self.DENSIFICATION_END_ITERATION < iteration < self.NUM_ITERATIONS - 100:
             self.model.gaussians.compute_3d_filter(dataset.train())
-
-    @training_callback(active='ERROR_VOLUME.USE_3D_FILTER', priority=95, start_iteration='DENSIFICATION_END_ITERATION', iteration_stride=100)
-    @torch.no_grad()
-    def recompute_error_volume_3d_filter(self, iteration: int, dataset: 'BaseDataset') -> None:
-        """Recompute the error volume's 3D filter."""
-        if self.model.error_volume is not None and self.DENSIFICATION_END_ITERATION < iteration < self.NUM_ITERATIONS - 100:
-            self.model.error_volume.compute_3d_filter(dataset.train(), self.ERROR_VOLUME.DOWNSAMPLING)
 
     @training_callback(priority=90, start_iteration='ADC.OPACITY_RESET_INTERVAL', end_iteration='DENSIFICATION_END_ITERATION', iteration_stride='ADC.OPACITY_RESET_INTERVAL')
     @torch.no_grad()
@@ -378,6 +382,8 @@ class EViLTrainer(GuiTrainer):
             update_error_volume_densification_info=self.ERROR_VOLUME.DENSIFICATION_MODE == 'confidence' and densifying,
             structural_error_map=structural_error_map,
             downsampling=self.ERROR_VOLUME.DOWNSAMPLING,
+            render_confidence=iteration >= 500,
+            render_error_volume=densifying,
         )
         # calculate loss
         # compose gt with background color if needed  # FIXME: integrate into data model
@@ -387,8 +393,7 @@ class EViLTrainer(GuiTrainer):
         if self.DENSIFICATION_MODE == 'evil' and structural_error_map is not None:
             # the rendered error volume is accumulated per Gaussian in the backward pass
             structural_error_map.copy_(torch.nn.functional.interpolate(optical_depth.detach()[None], size=structural_error_map.shape, mode='bilinear')[0, 0])
-        loss = self.loss(image, rgb_gt, optical_depth, confidence=confidence if iteration >= 500 else None,
-                         structural_error_map=structural_error_map if self.DENSIFICATION_MODE == 'confidence' else None)  # confidence weighting from 500 on
+        loss = self.loss(image, rgb_gt, optical_depth, confidence=confidence, structural_error_map=structural_error_map if self.DENSIFICATION_MODE == 'confidence' else None)
         # backward
         loss.backward()
         if initializing_colors:
@@ -400,7 +405,7 @@ class EViLTrainer(GuiTrainer):
         self.model.gaussians.post_optimizer_step(inject_noise=self.DENSIFICATION_MODE == 'mcmc' and self.MCMC.ADD_NOISE)
         if self.model.ppisp is not None:
             self.model.ppisp.step()
-        if self.model.error_volume is not None:
+        if self.model.error_volume is not None and densifying:
             self.model.error_volume.optimizer_step()
             self.model.error_volume.post_optimizer_step(inject_noise=self.ERROR_VOLUME.INJECT_NOISE)
 

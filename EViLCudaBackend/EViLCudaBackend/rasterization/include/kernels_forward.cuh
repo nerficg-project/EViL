@@ -136,7 +136,7 @@ namespace evil::rasterization::kernels::forward {
                 }
                 collected_color[thread_rank] = primitive_color[primitive_idx];
                 if (depth_stats != nullptr) collected_depth[thread_rank] = primitive_depth[primitive_idx];
-                if (confidences != nullptr) collected_confidence[thread_rank] = confidences[primitive_idx];
+                if (confidences != nullptr) collected_confidence[thread_rank] = expf(confidences[primitive_idx]);
             }
             block.sync();
             const int current_batch_size = min(config::block_size_blend, n_primitives_remaining);

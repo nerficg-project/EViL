@@ -17,7 +17,7 @@ from Logging import Logger
 from Datasets.utils import View
 from Methods.EViL.Appearance.utils import SH_C0, base_activation, inverse_base_activation, \
     residual_activation, color_activation, inverse_color_activation
-from Methods.EViL.EViLCudaBackend import FusedAdam, initialize_appearance
+from Methods.EViL.EViLCudaBackend import FusedAdam, initialize_appearance, compute_residual_colors
 from Optim.adam_utils import extend_param_groups, prune_param_groups, reset_state, sort_param_groups
 from Optim.lr_utils import CosineDecayPolicy
 import Thirdparty.TinyCudaNN as tcnn
@@ -112,7 +112,7 @@ class AppearanceModel(torch.nn.Module):
         """Sets the base colors of the masked Gaussians so that their colors seen from the given position match rgbs."""
         target_colors = self.inverse_color_activation(rgbs)
         if self.active_degree > 0:
-            target_colors = target_colors - self.residual_colors(torch.nn.functional.normalize(means - position))[indices]
+            target_colors = target_colors - compute_residual_colors(indices, means, position, self.active_degree, **self.raw_parameters)
         selected = indices[mask]
         self._base_colors[selected] = self.inverse_base_activation(target_colors[mask])
         reset_state(self.optimizer, group_names=['base_colors'], indices=selected)

@@ -51,6 +51,8 @@ namespace evil::rasterization {
         tcnn::CudaRtcKernel* preprocess_backward_kernel(const bool eval3d);
         tcnn::CudaRtcKernel* precomputed_forward_kernel(const bool eval3d);
         tcnn::CudaRtcKernel* precomputed_backward_kernel(const bool eval3d);
+        // lazily built jit-compiled residual colors kernel of the configured appearance model
+        tcnn::CudaRtcKernel* residual_colors_kernel();
 
         // fused mlp only
         bool needs_mlp_outputs() const;
@@ -82,6 +84,7 @@ namespace evil::rasterization {
         std::array<std::unique_ptr<tcnn::CudaRtcKernel>, 2> m_preprocess_backward_kernels;
         std::array<std::unique_ptr<tcnn::CudaRtcKernel>, 2> m_precomputed_forward_kernels;
         std::array<std::unique_ptr<tcnn::CudaRtcKernel>, 2> m_precomputed_backward_kernels;
+        std::unique_ptr<tcnn::CudaRtcKernel> m_residual_colors_kernel;
 
         void check_appearance_set() const;
         void check_residual_mlp() const;

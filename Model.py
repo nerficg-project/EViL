@@ -16,7 +16,7 @@ from Methods.Base.Model import BaseModel
 from Cameras.utils import quaternion_to_rotation_matrix
 from Methods.EViL.Appearance import create_appearance_model
 from Methods.EViL.utils import GaussianPointCloud
-from Methods.EViL.EViLCudaBackend import DensityFalloff, FusedAdam, update_3d_filter, relocation_adjustment, add_noise, ct_add_noise
+from Methods.EViL.EViLCudaBackend import DensityFalloff, FusedAdam, update_3d_filter, relocation_adjustment, add_noise, compute_color_initialization_targets, ct_add_noise
 from Optim.adam_utils import replace_param_group_data, prune_param_groups, extend_param_groups, sort_param_groups, reset_state
 from Optim.lr_utils import LRDecayPolicy
 from Optim.knn_utils import compute_root_mean_squared_knn_distances
@@ -115,6 +115,11 @@ class Gaussians(torch.nn.Module):
     def confidences(self) -> torch.Tensor | None:
         """Returns the Gaussians' confidences (N, 1), if available."""
         return self._confidences.exp() if self._confidences is not None else None
+
+    @property
+    def raw_confidences(self) -> torch.Tensor | None:
+        """Returns the Gaussians' confidences in log space (N, 1), if available."""
+        return self._confidences
 
     @property
     def raw_appearance_parameters(self) -> dict[str, torch.Tensor]:
@@ -627,12 +632,10 @@ class Gaussians(torch.nn.Module):
             # relocated Gaussians await color initialization, added ones get a single attempt
             self._color_init_iterations[dead_indices] = iteration
             self._color_init_iterations = torch.cat([self._color_init_iterations, torch.zeros(n_added_gaussians, dtype=torch.int32, device='cuda')])
+
+            # if they were set, color initialization candidates and 3d filter are now no longer valid
             self._color_init_candidates = None
             self._filter_3d = None
-
-        # densification info and structural errors are now no longer valid
-        self.reset_densification_info(use_abs_grad=True)
-        self.reset_structural_errors()
 
     def color_init_candidates(self) -> torch.Tensor:
         """Returns the indices of the Gaussians that may await color initialization (cached until the next densification or sorting)."""
@@ -645,20 +648,12 @@ class Gaussians(torch.nn.Module):
         """Sets the base colors of pending Gaussians seen small and in front of the camera to the ground truth colors at their projected centers."""
         if candidates.shape[0] == 0:
             return
-        camera = view.camera
-        placement_iterations = self._color_init_iterations[candidates]
-        positions_view = self._means[candidates] @ view.w2c[:3, :3].T + view.w2c[:3, 3]
-        depths = positions_view[:, 2]
-        x = positions_view[:, 0] / depths * camera.focal_x + camera.center_x
-        y = positions_view[:, 1] / depths * camera.focal_y + camera.center_y
-        radii = camera.focal_x * self._scales[candidates].amax(dim=1).exp() / depths
-        initialize = (placement_iterations >= 0) & (self._densification_info[0, candidates] > visibility_counts) & (depths > 0.2) \
-            & (x >= 0.0) & (x <= camera.width) & (y >= 0.0) & (y <= camera.height) & (radii < 16.0)
-        grid = torch.stack([x / camera.width * 2.0 - 1.0, y / camera.height * 2.0 - 1.0], dim=-1)
-        rgbs = torch.nn.functional.grid_sample(rgb_gt[None], grid[None, None], mode='bilinear', align_corners=False)[0, :, 0].T
+        # initialized and expired candidates stop pending
+        initialize, rgbs = compute_color_initialization_targets(
+            candidates, self._densification_info[0, candidates] > visibility_counts, self._means, self._scales, self._color_init_iterations, view.w2c, rgb_gt,
+            view.camera.focal_x, view.camera.focal_y, view.camera.center_x, view.camera.center_y, iteration, n_iterations,
+        )
         self.appearance.initialize_colors(candidates, initialize, self._means, view.position, rgbs)
-        expired = initialize | (iteration - placement_iterations >= n_iterations)
-        self._color_init_iterations[candidates] = placement_iterations.masked_fill(expired, -1)
 
     def apply_morton_ordering(self) -> None:
         """Applies Morton ordering to the Gaussians."""

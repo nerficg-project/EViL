@@ -138,6 +138,7 @@ class _Rasterize(torch.autograd.Function):
             mlp_weights_half,
             mlp_outputs,
             fwd_ctx,
+            confidences,
             primitive_buffers,
             tile_buffers,
             instance_buffers,
@@ -209,7 +210,7 @@ def diff_rasterize(
     structural_error_map: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Differentiable rasterization; a given (3, H, W) depth_stats buffer is filled with the expected depth, depth variance, and alpha per pixel.
-    Given (N, 1) confidences, the (1, H, W) confidence map is returned as well; the remaining buffers are for evil and confidence-aware densification."""
+    Given (N, 1) confidences in log space, the (1, H, W) confidence map is returned as well; the remaining buffers are for evil and confidence-aware densification."""
     image, confidence_map = _Rasterize.apply(
         means,
         scales,
@@ -246,7 +247,7 @@ def rasterize(
     depth_stats: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Inference rasterization; a given (3, H, W) depth_stats buffer is filled with the expected depth, depth variance, and alpha per pixel.
-    Given (N, 1) confidences, the confidence map is returned as well."""
+    Given (N, 1) confidences in log space, the confidence map is returned as well."""
     image, confidence_map = _C.inference(
         _rasterizer,
         means,
@@ -290,4 +291,27 @@ def update_pruning_scores(
         residual_params if residual_params is not None else torch.empty(0, dtype=torch.float32, device='cuda'),
         mlp_weights.detach().half().contiguous() if mlp_weights is not None else torch.empty(0, dtype=torch.float16, device='cuda'),
         *rasterizer_settings.as_tuple(),
+    )
+
+
+def compute_residual_colors(
+    indices: torch.Tensor,
+    means: torch.Tensor,
+    cam_position: torch.Tensor,
+    appearance_degree: int,
+    base_colors: torch.Tensor,
+    residual_params: torch.Tensor | None = None,
+    mlp_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Evaluates the view-dependent color residual of the indexed primitives seen from cam_position as the rasterizer does,
+    from the same means and raw appearance parameters (N, 3); no gradients."""
+    return _C.compute_residual_colors(
+        _rasterizer,
+        indices,
+        means,
+        base_colors,
+        residual_params if residual_params is not None else torch.empty(0, dtype=torch.float32, device='cuda'),
+        mlp_weights.detach().half().contiguous() if mlp_weights is not None else torch.empty(0, dtype=torch.float16, device='cuda'),
+        cam_position,
+        appearance_degree,
     )

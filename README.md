@@ -18,7 +18,7 @@ The error volume is a model of Lagrangian-CT, our cone-beam CT framework from th
 
 - __Decoupled:__ the error volume is an independent set of primitives that only receives the error and depth maps of the 3DGS model.
 - __Surface-aware:__ the rendered depth and its variance pull the errors to the visible surfaces.
-- __Online:__ the error volume is updated in every iteration, and its projections replace the error signal of confidence-aware densification.
+- __Online:__ the error volume is updated in every iteration until the densification ends, and its projections replace the error signal of confidence-aware densification.
 
 The code of the paper is split into two methods for the [NeRFICG](https://github.com/nerficg-project/nerficg) framework, one per repository:
 

@@ -56,6 +56,7 @@ namespace evil::rasterization {
         const torch::Tensor& mlp_weights,
         const torch::Tensor& mlp_outputs,
         const torch::Tensor& fwd_ctx,
+        const torch::Tensor& confidences,
         const torch::Tensor& primitive_buffers,
         const torch::Tensor& tile_buffers,
         const torch::Tensor& instance_buffers,
@@ -140,5 +141,16 @@ namespace evil::rasterization {
         const bool eval3d,
         const bool render_base,
         const bool render_residual);
+
+    torch::Tensor
+    residual_colors_wrapper(
+        Rasterizer& rasterizer,
+        const torch::Tensor& indices,
+        const torch::Tensor& means,
+        const torch::Tensor& base_colors,
+        const torch::Tensor& residual_params,
+        const torch::Tensor& mlp_weights,
+        const torch::Tensor& cam_position,
+        const int appearance_degree);
 
 }

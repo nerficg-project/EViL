@@ -17,6 +17,7 @@ namespace evil::rasterization {
         const float4* rotations,
         const float* opacities,
         const AppearanceInputs& appearance,
+        const float* confidences,
         const float4* w2c,
         const float3* cam_position,
         const float3* bg_color,

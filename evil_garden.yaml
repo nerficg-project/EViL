@@ -172,7 +172,7 @@ TRAINING:
     PARAMETER_EMA:  # exponential moving average of all Gaussian parameters, replaces them after training
         DECAY: 0.999  # 0.0 disables the average
         START_ITERATION: 25_001  # after the last densification and Morton ordering
-    ERROR_VOLUME:  # reconstructed throughout training (its densification follows the densification schedule above), saved with the model, rendered at inference
+    ERROR_VOLUME:  # reconstructed until the last densification (its own densification follows the schedule above), saved with the model, rendered at inference
         DENSIFICATION_MODE: confidence  # 'mcmc': relocation of dead primitives and growth sampled by opacity; 'confidence': relocation by the least explained error and growth sampled by the gradient rank
         MAX_PRIMITIVES: 1_000_000  # cap for the densification of the error volume
         INJECT_NOISE: false  # opacity-gated position noise of MCMC (https://arxiv.org/abs/2404.09591) for the error volume

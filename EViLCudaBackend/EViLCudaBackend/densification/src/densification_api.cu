@@ -268,6 +268,61 @@ namespace evil::densification {
         }
     }
 
+    __global__ void color_initialization_targets_cu(
+        const int64_t* __restrict__ candidates,
+        const bool* __restrict__ visible,
+        const float3* __restrict__ means,
+        const float3* __restrict__ raw_scales,
+        int* __restrict__ color_init_iterations,
+        const float4* __restrict__ w2c,
+        const float* __restrict__ rgb_gt,
+        bool* __restrict__ initialize,
+        float3* __restrict__ rgbs,
+        const float focal_x,
+        const float focal_y,
+        const float center_x,
+        const float center_y,
+        const int iteration,
+        const int n_iterations,
+        const int width,
+        const int height,
+        const uint n_candidates)
+    {
+        const uint candidate_idx = blockIdx.x * blockDim.x + threadIdx.x;
+        if (candidate_idx >= n_candidates) return;
+        const int64_t primitive_idx = candidates[candidate_idx];
+
+        // projected center and sigma in pixels
+        const float3 mean = means[primitive_idx];
+        const float4 M1 = w2c[0], M2 = w2c[1], M3 = w2c[2];
+        const float depth = dot(make_float3(M3), mean) + M3.w;
+        const float x = (dot(make_float3(M1), mean) + M1.w) / depth * focal_x + center_x;
+        const float y = (dot(make_float3(M2), mean) + M2.w) / depth * focal_y + center_y;
+        const float3 raw_scale = raw_scales[primitive_idx];
+        const float radius = focal_x * expf(fmaxf(raw_scale.x, fmaxf(raw_scale.y, raw_scale.z))) / depth;
+        const int placement_iteration = color_init_iterations[primitive_idx];
+        const bool initialized = placement_iteration >= 0 && visible[candidate_idx] && depth > config::color_initialization_min_depth && x >= 0.0f && x <= width && y >= 0.0f && y <= height && radius < config::color_initialization_max_radius;
+        initialize[candidate_idx] = initialized;
+        if (initialized || iteration - placement_iteration >= n_iterations) color_init_iterations[primitive_idx] = -1; // stop pending
+
+        // ground truth color at the projected center, bilinear with zeros outside the image (pixel centers at +0.5)
+        float3 rgb = make_float3(0.0f);
+        if (initialized) {
+            const float pixel_x = x - 0.5f, pixel_y = y - 0.5f;
+            const int x0 = __float2int_rd(pixel_x), y0 = __float2int_rd(pixel_y);
+            const float weight_x = pixel_x - x0, weight_y = pixel_y - y0;
+            const int n_pixels = width * height;
+            for (int corner = 0; corner < 4; ++corner) {
+                const int corner_x = x0 + corner % 2, corner_y = y0 + corner / 2;
+                if (corner_x < 0 || corner_x >= width || corner_y < 0 || corner_y >= height) continue;
+                const int pixel_idx = corner_y * width + corner_x;
+                const float weight = (corner % 2 ? weight_x : 1.0f - weight_x) * (corner / 2 ? weight_y : 1.0f - weight_y);
+                rgb += weight * make_float3(rgb_gt[pixel_idx], rgb_gt[n_pixels + pixel_idx], rgb_gt[2 * n_pixels + pixel_idx]);
+            }
+        }
+        rgbs[candidate_idx] = rgb;
+    }
+
     std::tuple<torch::Tensor, torch::Tensor>
     relocation_wrapper(
         const torch::Tensor& old_opacities,
@@ -391,6 +446,53 @@ namespace evil::densification {
         CHECK_CUDA(config::debug, "farthest_point_sampling")
 
         return sample_indices;
+    }
+
+    std::tuple<torch::Tensor, torch::Tensor>
+    color_initialization_targets_wrapper(
+        const torch::Tensor& candidates,
+        const torch::Tensor& visible,
+        const torch::Tensor& means,
+        const torch::Tensor& raw_scales,
+        torch::Tensor& color_init_iterations,
+        const torch::Tensor& w2c,
+        const torch::Tensor& rgb_gt,
+        const float focal_x,
+        const float focal_y,
+        const float center_x,
+        const float center_y,
+        const int iteration,
+        const int n_iterations)
+    {
+        const at::cuda::CUDAGuard device_guard(means.device());
+
+        const int n_candidates = candidates.size(0);
+        torch::Tensor initialize = torch::empty({n_candidates}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
+        torch::Tensor rgbs = torch::empty({n_candidates, 3}, torch::TensorOptions().dtype(torch::kFloat).device(torch::kCUDA));
+
+        color_initialization_targets_cu<<<div_round_up(n_candidates, config::block_size_color_initialization_targets), config::block_size_color_initialization_targets, 0, at::cuda::getCurrentCUDAStream()>>>(
+            candidates.contiguous().data_ptr<int64_t>(),
+            visible.contiguous().data_ptr<bool>(),
+            reinterpret_cast<float3*>(means.contiguous().data_ptr<float>()),
+            reinterpret_cast<float3*>(raw_scales.contiguous().data_ptr<float>()),
+            color_init_iterations.data_ptr<int>(),
+            reinterpret_cast<float4*>(w2c.contiguous().data_ptr<float>()),
+            rgb_gt.contiguous().data_ptr<float>(),
+            initialize.data_ptr<bool>(),
+            reinterpret_cast<float3*>(rgbs.data_ptr<float>()),
+            focal_x,
+            focal_y,
+            center_x,
+            center_y,
+            iteration,
+            n_iterations,
+            rgb_gt.size(2),
+            rgb_gt.size(1),
+            n_candidates
+        );
+        CHECK_CUDA(config::debug, "compute_color_initialization_targets")
+
+        return std::make_tuple(initialize, rgbs);
     }
 
 }

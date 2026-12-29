@@ -114,10 +114,13 @@ class EViLRenderer(BaseRenderer):
         update_error_volume_densification_info: bool,
         structural_error_map: torch.Tensor | None,
         downsampling: int,
+        render_confidence: bool,
+        render_error_volume: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        """Renders an image, the confidence map (if available), and the error volume's optical depth (if available, at 1/downsampling of the resolution) for a given view."""
-        depth_stats = torch.empty((3, view.camera.height, view.camera.width), dtype=torch.float32, device='cuda') if self.model.error_volume is not None and self.ERROR_VOLUME_SURFACE_WEIGHTING else None
-        confidences = self.model.gaussians.confidences
+        """Renders an image, the confidence map (if requested and available), and the error volume's optical depth (if requested and available, at 1/downsampling of the resolution) for a given view."""
+        render_error_volume = render_error_volume and self.model.error_volume is not None
+        depth_stats = torch.empty((3, view.camera.height, view.camera.width), dtype=torch.float32, device='cuda') if render_error_volume and self.ERROR_VOLUME_SURFACE_WEIGHTING else None
+        confidences = self.model.gaussians.raw_confidences if render_confidence else None
         output = diff_rasterize(
             means=self.model.gaussians.means,
             scales=self.model.gaussians.raw_scales,
@@ -138,7 +141,7 @@ class EViLRenderer(BaseRenderer):
         image, confidence = output if confidences is not None else (output, None)
         if self.model.ppisp is not None:
             image = self.model.ppisp(image, view)
-        if self.model.error_volume is None:
+        if not render_error_volume:
             return image, confidence, None
         optical_depth = diff_ct_render(
             means=self.model.error_volume.means,
@@ -154,7 +157,7 @@ class EViLRenderer(BaseRenderer):
     def render_image_inference(self, view: View, to_chw: bool = False) -> dict[str, torch.Tensor]:
         """Renders an image (and the confidence map and error volume, if available) for a given view."""
         apply_ppisp = self.model.ppisp is not None and self.RENDER_BASE_COLOR  # PPISP does not make sense for the residual-only visualization
-        confidences = self.model.gaussians.confidences
+        confidences = self.model.gaussians.raw_confidences
         render_error_volume = self.RENDER_ERROR_VOLUME and self.model.error_volume is not None
         depth_stats = None
         if render_error_volume and self.ERROR_VOLUME_SURFACE_WEIGHTING:

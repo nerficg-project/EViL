@@ -24,6 +24,7 @@ namespace evil::rasterization::kernels::backward {
         const float4* __restrict__ primitive_MT1,
         const float4* __restrict__ primitive_MT2,
         const float4* __restrict__ primitive_MT3,
+        const float* __restrict__ confidences,
         const float3* __restrict__ bg_color,
         const float* __restrict__ grad_image,
         const float* __restrict__ grad_confidence_map,
@@ -76,9 +77,6 @@ namespace evil::rasterization::kernels::backward {
         const int tile_primitive_idx = tile_bucket_idx * 32 + lane_idx;
         const int instance_idx = tile_instance_range.x + tile_primitive_idx;
         const bool valid_primitive = tile_primitive_idx < tile_n_primitives;
-
-        // structural errors are accumulated with the impact scores (confidence-aware and evil densification) if a map is given
-        const bool compute_structural_errors = compute_impact && structural_error_map != nullptr;
 
         // load gaussian data
         uint primitive_idx = 0;
@@ -182,7 +180,7 @@ namespace evil::rasterization::kernels::backward {
                         float grad_confidence_pixel = 0.0f, structural_error_pixel = 0.0f;
                         if (pixel_coords.x < width && pixel_coords.y < height) {
                             if constexpr (compute_confidence_grad) grad_confidence_pixel = grad_confidence_map[pixel_idx];
-                            if (compute_structural_errors) structural_error_pixel = structural_error_map[pixel_idx];
+                            if constexpr (compute_impact) structural_error_pixel = structural_error_map[pixel_idx];
                         }
                         collected_confidence_info_pixel[lane_idx] = make_float3(
                             alpha_pixel > 0.0f ? grad_confidence_pixel / alpha_pixel : 0.0f,
@@ -215,7 +213,7 @@ namespace evil::rasterization::kernels::backward {
                 grad_alpha_common = warp.shfl_up(grad_alpha_common, 1);
                 if constexpr (compute_confidence_grad) grad_confidence_pixel = warp.shfl_up(grad_confidence_pixel, 1);
                 if constexpr (compute_impact) final_transmittance_pixel = warp.shfl_up(final_transmittance_pixel, 1);
-                if (compute_structural_errors) structural_error_pixel = warp.shfl_up(structural_error_pixel, 1);
+                if constexpr (compute_impact) structural_error_pixel = warp.shfl_up(structural_error_pixel, 1);
             }
 
             // which pixel index should this thread deal with?
@@ -274,7 +272,7 @@ namespace evil::rasterization::kernels::backward {
             }
 
             const float blending_weight = transmittance * alpha;
-            if (compute_structural_errors) structural_error_accum += blending_weight * structural_error_pixel;
+            if constexpr (compute_impact) structural_error_accum += blending_weight * structural_error_pixel;
 
             // confidence gradient (none for the geometry)
             if constexpr (compute_confidence_grad) dL_dconfidence_accum += blending_weight * grad_confidence_pixel;
@@ -392,12 +390,12 @@ namespace evil::rasterization::kernels::backward {
             atomicAdd(&grad_color[primitive_idx], dL_dcolor_accum.x);
             atomicAdd(&grad_color[n_primitives + primitive_idx], dL_dcolor_accum.y);
             atomicAdd(&grad_color[2 * n_primitives + primitive_idx], dL_dcolor_accum.z);
-            if constexpr (compute_confidence_grad) atomicAdd(&grad_confidences[primitive_idx], dL_dconfidence_accum);
+            if constexpr (compute_confidence_grad) atomicAdd(&grad_confidences[primitive_idx], dL_dconfidence_accum * expf(confidences[primitive_idx]));
             if constexpr (compute_impact) {
                 // relocation scores are non-negative, so their bit patterns order like signed integers
                 if (max_relocation_score > 0.0f) atomicMax(reinterpret_cast<int*>(&relocation_scores[primitive_idx]), __float_as_int(max_relocation_score));
+                atomicAdd(&structural_errors[primitive_idx], structural_error_accum);
             }
-            if (compute_structural_errors) atomicAdd(&structural_errors[primitive_idx], structural_error_accum);
         }
     }
 

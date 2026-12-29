@@ -33,6 +33,7 @@ namespace evil::rasterization {
     void Rasterizer::invalidate_appearance_kernels() {
         for (auto& kernel : m_preprocess_forward_kernels) kernel = nullptr;
         for (auto& kernel : m_preprocess_backward_kernels) kernel = nullptr;
+        m_residual_colors_kernel = nullptr;
         // the precomputed-colors kernels are appearance independent and stay cached
         m_params_jit = torch::Tensor();
     }
@@ -248,6 +249,16 @@ namespace evil::rasterization {
             kernel = std::make_unique<tcnn::CudaRtcKernel>(kernel_name("preprocess_backward", true, eval3d), assemble_rtc_source("preprocess_backward.cu", true, true, eval3d));
         }
         return kernel.get();
+    }
+
+    tcnn::CudaRtcKernel* Rasterizer::residual_colors_kernel() {
+        check_appearance_set();
+        if (m_appearance == AppearanceModel::Neural) check_residual_mlp();
+        if (m_residual_colors_kernel == nullptr) {
+            check_jit_support();
+            m_residual_colors_kernel = std::make_unique<tcnn::CudaRtcKernel>(kernel_name("residual_colors", false, false), assemble_rtc_source("residual_colors.cu", false, false, false));
+        }
+        return m_residual_colors_kernel.get();
     }
 
     bool Rasterizer::needs_mlp_outputs() const {
