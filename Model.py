@@ -530,56 +530,63 @@ class Gaussians(torch.nn.Module):
         self.relocation_densification(-self._confidences[:, 0], self._structural_errors, min_opacity, cap_max, iteration, relocate)
 
     def relocation_densification(self, errors: torch.Tensor, secondary_errors: torch.Tensor, min_opacity: float, cap_max: int, iteration: int, relocate: bool) -> None:
-        """Relocates degenerate and the lowest-impact Gaussians and adds new ones up to a cap, sampling the sources by the given errors."""
+        """Relocates the lowest-impact Gaussians and adds new ones up to a cap, copying mostly high-gradient Gaussians with large errors."""
+        # relocate
         n_gaussians = self._means.shape[0]
-        # degenerate Gaussians are no longer rendered; until 5k only Gaussians that never contributed are relocated, then the lowest 10 %,
-        # decaying after 10k; sources and copies placed since the last relocation are exempt (inf)
-        dead_mask = self._rotations.mul(self._rotations).sum(dim=1) < 1e-8
+        dead_mask = torch.zeros(n_gaussians, dtype=torch.bool, device='cuda')
         if relocate:
-            scores = self._relocation_scores.masked_fill(dead_mask, torch.inf)
+            # the 10 % with the lowest impact (until 5k only those that never contributed, fading out after 10k)
             share = 0.1 if iteration < 10_000 else 0.1 * math.exp(-0.5 * ((iteration - 10_000) / 5_000) ** 2)
             n_relocated = int(share * n_gaussians)
             if iteration < 5_000:
-                n_relocated = min(n_relocated, (scores == 0.0).sum().item())
+                n_relocated = min(n_relocated, (self._relocation_scores == 0.0).sum().item())
             if n_relocated > 0:
-                dead_mask[torch.topk(scores, n_relocated, largest=False, sorted=False).indices] = True
+                dead_mask[torch.topk(self._relocation_scores, n_relocated, largest=False, sorted=False).indices] = True
             self.reset_relocation_scores()
-        dead_indices = torch.where(dead_mask)[0]
-        alive_indices = torch.where(~dead_mask)[0]
-        n_dead_gaussians = dead_indices.shape[0]
-        n_added_gaussians = max(0, min(cap_max, int(1.05 * n_gaussians)) - n_gaussians)
-        n_samples = n_dead_gaussians + n_added_gaussians
-        if n_samples > 0:
-            # sample existing Gaussians to copy, 80 % by the rank of the absgrad weighted by the rank of the errors (faded in until 5k) and 20 %
-            # by the secondary errors; transparent Gaussians and ones awaiting color initialization are no sources
+        n_dead_gaussians = dead_mask.sum().item()
+
+        # refill the dead Gaussians and add new ones up to the cap
+        n_target = min(cap_max, int(1.05 * n_gaussians))
+        n_added_gaussians = max(0, n_target - n_gaussians)
+        n_sampled = n_dead_gaussians + n_added_gaussians
+        if n_sampled > 0:
+            # sample existing Gaussians to copy: 80 % by gradient rank (increasingly weighted by error rank until 5k),
+            # 20 % by secondary error; faint Gaussians and those awaiting color initialization are skipped
+            dead_indices = torch.where(dead_mask)[0]
+            alive_indices = torch.where(~dead_mask)[0]
             n_alive = alive_indices.shape[0]
-            excluded = (self.opacities[alive_indices, 0] <= min_opacity) | (self._color_init_iterations[alive_indices] >= 0)
             normalized_ranks = torch.arange(n_alive, dtype=torch.float32, device='cuda') / (n_alive - 1)
             grads = self._densification_info[2, alive_indices] / self._densification_info[0, alive_indices].clamp_min(1.0)
             grad_ranks = torch.empty_like(grads).scatter_(0, grads.argsort(), normalized_ranks)
             errors = errors[alive_indices]
             error_ranks = torch.searchsorted(errors.sort().values, errors).float() / (n_alive - 1)  # equal errors share the lowest rank
             error_weight = min(iteration / 5_000, 1.0)
-            weights = (grad_ranks * (1.0 - error_weight + error_weight * (0.2 + error_ranks))).masked_fill(excluded, 0.0)
+            weights = grad_ranks * ((1.0 - error_weight) + error_weight * (0.2 + error_ranks))
+            opacities = self.opacities.flatten()
+            faint_or_pending = (opacities[alive_indices] <= min_opacity) | (self._color_init_iterations[alive_indices] >= 0)
+            weights[faint_or_pending] = 0.0
             if weights.sum() <= 0.0:
                 weights = torch.ones_like(weights)
-            secondary_errors = secondary_errors[alive_indices].masked_fill(excluded, 0.0)
-            n_secondary_samples = int(0.2 * n_samples) if secondary_errors.sum() > 0.0 else 0
+            secondary_errors = secondary_errors[alive_indices].masked_fill(faint_or_pending, 0.0)
+            n_secondary_samples = int(0.2 * n_sampled) if secondary_errors.sum() > 0.0 else 0
             sampled_indices = alive_indices[torch.cat([
                 multinomial(secondary_errors, n_secondary_samples),
-                multinomial(weights, n_samples - n_secondary_samples),
+                multinomial(weights, n_sampled - n_secondary_samples),
             ])]
 
-            # compute the adjusted opacities and scales, and sample the positions of the copies from the adjusted sources
-            counts = torch.bincount(sampled_indices, minlength=n_gaussians)[sampled_indices] + 1  # +1 for the original Gaussian
+            # compute the adjusted opacities and scales
+            _, inverse, counts_per_unique = sampled_indices.unique(sorted=False, return_inverse=True, return_counts=True)
+            counts = counts_per_unique[inverse] + 1  # +1 for the original Gaussian
             adjusted_opacities, adjusted_scales = relocation_adjustment(
-                self.opacities[sampled_indices],
-                self.scales[sampled_indices],
+                opacities[sampled_indices],
+                self._scales[sampled_indices].exp(),
                 counts,
             )
             adjusted_opacities = adjusted_opacities.clamp(min_opacity, 1.0 - torch.finfo(torch.float32).eps).logit()
-            rotations = quaternion_to_rotation_matrix(self.rotations[sampled_indices], normalize=False)
-            new_means = self._means[sampled_indices] + (rotations @ (adjusted_scales * torch.randn_like(adjusted_scales))[..., None])[..., 0]
+
+            # sample the positions of the copies within the adjusted Gaussians
+            offsets = (quaternion_to_rotation_matrix(self._rotations[sampled_indices]) @ (adjusted_scales * torch.randn_like(adjusted_scales))[..., None])[..., 0]
+            new_means = self._means[sampled_indices] + offsets
             adjusted_scales = adjusted_scales.log()
 
             # update existing sampled Gaussians
@@ -615,8 +622,8 @@ class Gaussians(torch.nn.Module):
             self.appearance.reset_optimizer_state(sampled_indices)
 
             # exempt sampled Gaussians and their copies from the next relocation
-            self._relocation_scores[torch.cat([sampled_indices, dead_indices])] = torch.inf
-            self._relocation_scores = torch.cat([self._relocation_scores, torch.full((n_added_gaussians,), torch.inf, dtype=torch.float32, device='cuda')])
+            self._relocation_scores[torch.cat([sampled_indices, dead_indices])] = float('inf')
+            self._relocation_scores = torch.cat([self._relocation_scores, torch.full((n_added_gaussians,), float('inf'), dtype=torch.float32, device='cuda')])
             # relocated Gaussians await color initialization, added ones get a single attempt
             self._color_init_iterations[dead_indices] = iteration
             self._color_init_iterations = torch.cat([self._color_init_iterations, torch.zeros(n_added_gaussians, dtype=torch.int32, device='cuda')])
@@ -1084,16 +1091,17 @@ class ErrorVolume(torch.nn.Module):
         dead_indices = torch.where(dead_mask)[0]
         alive_indices = torch.where(~dead_mask)[0]
         n_dead_primitives = dead_indices.shape[0]
-        n_added_primitives = max(0, min(cap_max, int(1.05 * self.n_primitives)) - self.n_primitives)
-        n_samples = n_dead_primitives + n_added_primitives
-        if n_samples > 0 and alive_indices.shape[0] > 1:
+        n_target = min(cap_max, int(1.05 * self.n_primitives))
+        n_added_primitives = max(0, n_target - self.n_primitives)
+        n_sampled = n_dead_primitives + n_added_primitives
+        if n_sampled > 0 and alive_indices.shape[0] > 1:
             # sources by the rank of the mean gradient per rendering
             grads = (gradient_norms / counts.clamp_min(1.0))[alive_indices]
             normalized_ranks = torch.arange(alive_indices.shape[0], dtype=torch.float32, device='cuda') / (alive_indices.shape[0] - 1)
             weights = torch.empty_like(grads).scatter_(0, grads.argsort(), normalized_ranks)
             if weights.sum() <= 0.0:
                 weights = torch.ones_like(weights)
-            sampled_indices = alive_indices[multinomial(weights, n_samples)]
+            sampled_indices = alive_indices[multinomial(weights, n_sampled)]
             adjusted_densities = self._split_densities(sampled_indices, min_opacity)
             self._densities[sampled_indices] = adjusted_densities
 
@@ -1103,7 +1111,7 @@ class ErrorVolume(torch.nn.Module):
             self._densities[dead_indices] = adjusted_densities[:n_dead_primitives]
             self._scales[dead_indices] = self._scales[relocated_indices]
             self._rotations[dead_indices] = self._rotations[relocated_indices]
-            self._relocation_scores[dead_indices] = torch.inf
+            self._relocation_scores[dead_indices] = float('inf')
 
             # add the remaining samples as new primitives
             added_indices = sampled_indices[n_dead_primitives:]
@@ -1118,7 +1126,7 @@ class ErrorVolume(torch.nn.Module):
                 self._densities = param_groups['densities']
                 self._scales = param_groups['scales']
                 self._rotations = param_groups['rotations']
-                self._relocation_scores = torch.cat([self._relocation_scores, torch.full((added_indices.shape[0],), torch.inf, device='cuda')])
+                self._relocation_scores = torch.cat([self._relocation_scores, torch.full((added_indices.shape[0],), float('inf'), device='cuda')])
             reset_state(self.optimizer, indices=torch.cat([sampled_indices, dead_indices]))
         self.reset_densification_info()
         self._filter_3d = None

@@ -214,7 +214,7 @@ class EViLTrainer(GuiTrainer):
         self.model.gaussians.initialize_from_point_cloud(initial_gaussians)
         self.model.gaussians.training_setup(self, radius)
         if self.DENSIFICATION_MODE == 'adc':
-            self.model.gaussians.reset_densification_info(self.ADC.USE_ABS_GRAD)
+            self.model.gaussians.reset_densification_info(use_abs_grad=self.ADC.USE_ABS_GRAD)
         if self.DENSIFICATION_MODE in ('evil', 'confidence'):
             self.model.gaussians.reset_relocation_scores()
             self.model.gaussians.reset_densification_info(use_abs_grad=True)
@@ -291,7 +291,7 @@ class EViLTrainer(GuiTrainer):
                 self.model.gaussians.importance_pruning(scores, pruning_ratio=self.ADC.SPEEDYSPLAT_PRUNING.SOFT_PRUNING_RATIO)
 
             if iteration < self.DENSIFICATION_END_ITERATION:
-                self.model.gaussians.reset_densification_info(self.ADC.USE_ABS_GRAD)
+                self.model.gaussians.reset_densification_info(use_abs_grad=self.ADC.USE_ABS_GRAD)
         if self.model.error_volume is not None:
             if self.ERROR_VOLUME.DENSIFICATION_MODE == 'confidence':
                 self.model.error_volume.confidence_densification(

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "helper_math.h"
+#include <type_traits>
 
 #define DEF inline constexpr
 
@@ -60,6 +61,20 @@ namespace evil::rasterization::config {
     DEF int subtile_width = 8;
     DEF int subtile_height = 4;
     DEF int subgrid_width = tile_width / subtile_width; // 2
+}
+
+namespace evil::rasterization {
+
+    // runtime dispatch to compile-time flags (host side)
+    template <typename F, typename... Flags>
+    constexpr auto with_flags(F&& f, const bool flag, const Flags... flags) {
+        const auto with_flag = [&](auto constant) {
+            if constexpr (sizeof...(flags) == 0) return f(constant);
+            else return with_flags([&](auto... constants) { return f(constant, constants...); }, flags...);
+        };
+        return flag ? with_flag(std::true_type{}) : with_flag(std::false_type{});
+    }
+
 }
 
 namespace config = evil::rasterization::config;

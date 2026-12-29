@@ -146,7 +146,7 @@ class _Rasterize(torch.autograd.Function):
         ctx.densification_info = densification_info
         ctx.relocation_scores = relocation_scores
         ctx.structural_errors = structural_errors
-        ctx.structural_error_map = structural_error_map
+        ctx.structural_error_map = structural_error_map  # filled in place by the caller between forward and backward
         ctx.mark_non_differentiable(densification_info, relocation_scores, structural_errors)
         return image, confidence_map
 

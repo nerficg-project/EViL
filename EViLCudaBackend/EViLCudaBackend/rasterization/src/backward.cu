@@ -4,7 +4,6 @@
 #include "rasterization_config.h"
 #include "utils.h"
 #include <tiny-cuda-nn/rtc_kernel.h>
-#include <type_traits>
 
 void evil::rasterization::backward(
     tcnn::CudaRtcKernel* rtc_preprocess_backward,
@@ -73,18 +72,12 @@ void evil::rasterization::backward(
 
     // note that with c++20 one could use a templated lambda to improve readability here
     auto dispatch_rasterize_backward = [&](const uint* instance_primitive_indices) {
-        const bool compute_abs_grad = grad_mean2d_abs_helper != nullptr || grad_position_view_abs_helper != nullptr;
-        const bool compute_confidence_grad = grad_confidences != nullptr;
-        const bool compute_impact = relocation_scores != nullptr;
-        const auto select_blend_backward_kernel = [&](auto eval3d_constant) {
-            constexpr bool eval3d = decltype(eval3d_constant)::value;
-            return compute_abs_grad
-                ? (compute_confidence_grad ? (compute_impact ? kernels::backward::blend_backward_cu<eval3d, true, true, true> : kernels::backward::blend_backward_cu<eval3d, true, true, false>)
-                                           : (compute_impact ? kernels::backward::blend_backward_cu<eval3d, true, false, true> : kernels::backward::blend_backward_cu<eval3d, true, false, false>))
-                : (compute_confidence_grad ? (compute_impact ? kernels::backward::blend_backward_cu<eval3d, false, true, true> : kernels::backward::blend_backward_cu<eval3d, false, true, false>)
-                                           : (compute_impact ? kernels::backward::blend_backward_cu<eval3d, false, false, true> : kernels::backward::blend_backward_cu<eval3d, false, false, false>));
-        };
-        const auto blend_backward_kernel = eval3d ? select_blend_backward_kernel(std::true_type{}) : select_blend_backward_kernel(std::false_type{});
+        const auto blend_backward_kernel = with_flags(
+            [](auto eval3d, auto abs_grad, auto confidence, auto impact) {
+                return kernels::backward::blend_backward_cu<decltype(eval3d)::value, decltype(abs_grad)::value, decltype(confidence)::value, decltype(impact)::value>;
+            },
+            eval3d, grad_mean2d_abs_helper != nullptr || grad_position_view_abs_helper != nullptr, grad_confidences != nullptr, structural_errors != nullptr
+        );
         blend_backward_kernel<<<n_buckets, 32, 0, stream>>>(
             tile_buffers.instance_ranges,
             tile_buffers.buckets_offset,
