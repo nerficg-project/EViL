@@ -124,6 +124,9 @@ nvcc_flags = [
     '-DTCNN_PARAMS_UNALIGNED',
     '-DTCNN_RTC',
     '-DTCNN_HALF_PRECISION=1',
+    # TODO: remove once fixed in tcnn; nvcc cannot compile its fmt version as C++20 (no effect in C++17)
+    '-DFMT_CONSTEVAL=',
+    '-DFMT_USE_NONTYPE_TEMPLATE_ARGS=0',
 ]
 if os.name == 'posix':
     nvcc_flags += ['-Xcompiler=-Wno-float-conversion', '-Xcompiler=-fno-strict-aliasing']
